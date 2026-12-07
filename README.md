@@ -22,7 +22,7 @@ Items the session needs (PipeWire, WirePlumber, the keyring, the portals and Oma
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/GrzeskoByte/omastart.git --enable
+omarchy plugin add https://github.com/GrzeskoByte/startup-impact.git --enable
 ```
 
 Update it with `omarchy plugin update io.github.grzeskobyte.omastart`, and remove it with `omarchy plugin remove io.github.grzeskobyte.omastart`.
@@ -38,7 +38,7 @@ Before Startup Impact first changes a file, it saves a copy in `~/.local/state/o
 Clone the repository into your plugin directory. The shell reloads the plugin each time you save a file:
 
 ```bash
-git clone https://github.com/GrzeskoByte/omastart.git ~/.config/omarchy/plugins/io.github.grzeskobyte.omastart
+git clone https://github.com/GrzeskoByte/startup-impact.git ~/.config/omarchy/plugins/io.github.grzeskobyte.omastart
 omarchy plugin enable io.github.grzeskobyte.omastart
 ```
 
