@@ -24,6 +24,7 @@ Item {
 
   property var _queue: []
   property var _current: null
+  property bool _timedOut: false
 
   function refresh() {
     enqueue({
@@ -76,21 +77,32 @@ Item {
       return
     _current = _queue[0]
     _queue = _queue.slice(1)
+    _timedOut = false
     proc.command = ["/usr/bin/python3", "-I", helperPath].concat(_current.args)
     proc.running = true
+    deadline.restart()
   }
 
   function _finish(text) {
+    deadline.stop()
     var job = _current
+    if (!job)
+      return
     var result = null
-    try {
-      result = JSON.parse(String(text || "").trim())
-    } catch (e) {
+    if (_timedOut)
       result = {
         ok: false,
-        error: "bad helper output"
+        error: "helper timed out"
       }
-    }
+    else
+      try {
+        result = JSON.parse(String(text || "").trim())
+      } catch (e) {
+        result = {
+          ok: false,
+          error: "bad helper output"
+        }
+      }
     if (!result || typeof result !== "object")
       result = {
         ok: false,
@@ -125,6 +137,19 @@ Item {
       waitForEnd: true
     }
     onExited: root._finish(out.text)
+  }
+
+  // The helper stops itself after 20 s; this is the backstop if it cannot.
+  Timer {
+    id: deadline
+    interval: 30000
+    repeat: false
+    onTriggered: {
+      if (!proc.running)
+        return
+      root._timedOut = true
+      proc.running = false
+    }
   }
 
   // Record startup cost once, while the session is still young. The helper

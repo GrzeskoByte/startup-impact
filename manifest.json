@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.grzeskobyte.omastart",
   "name": "Startup Impact",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "GrzeskoByte",
   "license": "MIT",
   "description": "See what each startup app costs at login in CPU time and memory, and turn startup apps on or off",

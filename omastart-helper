@@ -17,6 +17,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,6 +65,15 @@ LUA_LINE = re.compile(
 
 MAX_ITEMS = 300
 MAX_TEXT = 300
+MAX_FILE_BYTES = 256 * 1024
+MAX_DIR_ENTRIES = 1000
+KEEP_SNAPSHOTS = 5
+DEADLINE_S = 20
+
+BOOT_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+SNAPSHOT_NAME = re.compile(
+    r"^session-(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|unknown)-[0-9]{1,20}\.json$"
+)
 
 
 # ---------------------------------------------------------------- utilities
@@ -116,19 +127,57 @@ def backup_once(path):
         shutil.copy2(path, dest)
 
 
-def read_text(path):
+def read_text(path, limit=MAX_FILE_BYTES):
+    """Read a regular file of at most `limit` bytes; anything else is None.
+
+    O_NONBLOCK keeps a FIFO from blocking the open, and fstat rejects it
+    (and devices, sockets and directories) before any read happens.
+    """
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            return fh.read()
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return None
+        chunks, size = [], 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > limit:
+                return None
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def list_dir(directory):
+    """Names in `directory`, sorted, capped at MAX_DIR_ENTRIES."""
+    try:
+        with os.scandir(directory) as entries:
+            names = []
+            for entry in entries:
+                names.append(entry.name)
+                if len(names) >= MAX_DIR_ENTRIES:
+                    break
+    except OSError:
+        return []
+    return sorted(names)
 
 
 def load_json(path, default):
+    text = read_text(path)
+    if text is None:
+        return default
     try:
-        with open(path) as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
+        return json.loads(text)
+    except ValueError:
         return default
 
 
@@ -215,13 +264,12 @@ def desktop_applies(keys):
 def xdg_items():
     files = {}  # desktop id -> {"system": path, "user": path}
     for directory in reversed(SYSTEM_XDG_DIRS):
-        for name in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
+        for name in list_dir(directory):
             if name.endswith(".desktop"):
                 files.setdefault(name[:-8], {})["system"] = os.path.join(directory, name)
-    if os.path.isdir(USER_AUTOSTART):
-        for name in sorted(os.listdir(USER_AUTOSTART)):
-            if name.endswith(".desktop"):
-                files.setdefault(name[:-8], {})["user"] = os.path.join(USER_AUTOSTART, name)
+    for name in list_dir(USER_AUTOSTART):
+        if name.endswith(".desktop"):
+            files.setdefault(name[:-8], {})["user"] = os.path.join(USER_AUTOSTART, name)
 
     items = []
     for did, paths in sorted(files.items()):
@@ -282,6 +330,8 @@ def set_xdg(did, on):
         None,
     )
     user_text = read_text(user_path)
+    if user_text is None and os.path.lexists(user_path):
+        raise ValueError("%s is not a readable regular file" % user_path)
 
     if not on:
         if user_text is None:
@@ -457,7 +507,9 @@ def set_systemd(unit, on):
 # ---------------------------------------------------------------- impact
 
 def session_key():
-    boot = (read_text("/proc/sys/kernel/random/boot_id") or "unknown").strip()
+    boot = (read_text("/proc/sys/kernel/random/boot_id", limit=64) or "").strip()
+    if not BOOT_ID.match(boot):
+        boot = "unknown"
     info = show_units(["graphical-session.target"], ["ActiveEnterTimestampMonotonic"])
     start = int_or_none(info.get("graphical-session.target", {}).get("ActiveEnterTimestampMonotonic"))
     return boot, start
@@ -501,11 +553,33 @@ def cmd_snapshot(force=False):
     data = {"boot": boot, "sessionStart": start, "takenAtS": age, "units": measure(units, start)}
     os.makedirs(SNAPSHOT_DIR, exist_ok=True)
     atomic_write(path, json.dumps(data))
-    # keep the last few sessions only
-    old = sorted((os.path.join(SNAPSHOT_DIR, f) for f in os.listdir(SNAPSHOT_DIR)), key=os.path.getmtime)
-    for f in old[:-5]:
-        os.unlink(f)
+    prune_snapshots()
     return {"ok": True, "path": path, "units": len(data["units"])}
+
+
+def prune_snapshots():
+    """Delete all but the newest KEEP_SNAPSHOTS of our own snapshot files.
+
+    Only regular files whose names match SNAPSHOT_NAME are considered, so
+    nothing else that ends up in the cache directory is ever removed.
+    """
+    snapshots = []
+    for name in list_dir(SNAPSHOT_DIR):
+        if not SNAPSHOT_NAME.match(name):
+            continue
+        path = os.path.join(SNAPSHOT_DIR, name)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            snapshots.append((info.st_mtime, name, path))
+    snapshots.sort()
+    for _, _, path in snapshots[:-KEEP_SNAPSHOTS]:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def level(cpu_ms):
@@ -620,7 +694,17 @@ def cmd_run(iid, action):
     return {"ok": True, "id": iid, "action": action}
 
 
+class DeadlineExceeded(RuntimeError):
+    pass
+
+
+def on_deadline(signum, frame):
+    raise DeadlineExceeded("helper took longer than %d s" % DEADLINE_S)
+
+
 def main(argv):
+    signal.signal(signal.SIGALRM, on_deadline)
+    signal.alarm(DEADLINE_S)
     try:
         if argv[:1] == ["list"]:
             result = cmd_list()
@@ -636,6 +720,8 @@ def main(argv):
     except (LookupError, ValueError, PermissionError, RuntimeError, OSError, subprocess.SubprocessError) as e:
         print(json.dumps({"ok": False, "error": clip(e)}))
         return 1
+    finally:
+        signal.alarm(0)
     print(json.dumps(result))
     return 0
 

@@ -1,8 +1,13 @@
 """Tests for omastart-helper against a throwaway HOME. Run: python3 -m unittest discover tests"""
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
+import json
 import os
+import stat
+import time
 import tempfile
 import unittest
 
@@ -177,6 +182,103 @@ class ImpactTests(Base):
         self.assertEqual(self.h.level(300), "medium")
         self.assertEqual(self.h.level(10), "low")
         self.assertEqual(self.h.level(None), "unknown")
+
+
+class BoundedReadTests(Base):
+    def test_reads_a_regular_file_and_a_symlink_to_one(self):
+        path = os.path.join(self.root, "a.txt")
+        write(path, "hello")
+        link = os.path.join(self.root, "b.txt")
+        os.symlink(path, link)
+        self.assertEqual(self.h.read_text(path), "hello")
+        self.assertEqual(self.h.read_text(link), "hello")
+
+    def test_fifo_is_rejected_without_blocking(self):
+        fifo = os.path.join(self.root, "fifo")
+        os.mkfifo(fifo)
+        started = time.monotonic()
+        self.assertIsNone(self.h.read_text(fifo))
+        self.assertLess(time.monotonic() - started, 1)
+
+    def test_directory_and_missing_file_are_rejected(self):
+        self.assertIsNone(self.h.read_text(self.root))
+        self.assertIsNone(self.h.read_text(os.path.join(self.root, "missing")))
+
+    def test_oversized_file_is_rejected(self):
+        path = os.path.join(self.root, "big")
+        write(path, "x" * (self.h.MAX_FILE_BYTES + 1))
+        self.assertIsNone(self.h.read_text(path))
+        self.assertEqual(self.h.read_text(path, limit=self.h.MAX_FILE_BYTES + 1), "x" * (self.h.MAX_FILE_BYTES + 1))
+
+    def test_fifo_in_autostart_is_skipped(self):
+        os.makedirs(self.user_dir)
+        os.mkfifo(os.path.join(self.user_dir, "trap.desktop"))
+        write(os.path.join(self.user_dir, "ok.desktop"), "[Desktop Entry]\nName=Ok\nExec=ok\n")
+        self.assertEqual(sorted(self.xdg()), ["xdg:ok"])
+
+    def test_toggle_refuses_a_non_regular_user_file(self):
+        write(os.path.join(self.sys_dir, "app.desktop"), "[Desktop Entry]\nName=App\nExec=app\n")
+        os.makedirs(self.user_dir)
+        fifo = os.path.join(self.user_dir, "app.desktop")
+        os.mkfifo(fifo)
+        with self.assertRaises(ValueError):
+            self.h.set_xdg("app", False)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(fifo).st_mode))
+
+
+class SnapshotRetentionTests(Base):
+    BOOT = "0123abcd-0123-4abc-8def-0123456789ab"
+
+    def snapshot(self, start, age):
+        path = os.path.join(self.h.SNAPSHOT_DIR, "session-%s-%d.json" % (self.BOOT, start))
+        write(path, "{}")
+        stamp = time.time() - age
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def test_keeps_the_newest_snapshots_and_nothing_else_is_touched(self):
+        paths = [self.snapshot(start, age=100 - start) for start in range(8)]
+        unrelated = os.path.join(self.h.SNAPSHOT_DIR, "notes.txt")
+        write(unrelated, "keep me")
+        os.utime(unrelated, (0, 0))
+        os.makedirs(os.path.join(self.h.SNAPSHOT_DIR, "sub"))
+        target = os.path.join(self.root, "outside.json")
+        write(target, "{}")
+        link = os.path.join(self.h.SNAPSHOT_DIR, "session-%s-99.json" % self.BOOT)
+        os.symlink(target, link)
+        os.utime(link, (0, 0), follow_symlinks=False)
+
+        self.h.prune_snapshots()
+
+        remaining = sorted(p for p in paths if os.path.exists(p))
+        self.assertEqual(remaining, sorted(paths[3:]))
+        self.assertTrue(os.path.exists(unrelated))
+        self.assertTrue(os.path.isdir(os.path.join(self.h.SNAPSHOT_DIR, "sub")))
+        self.assertTrue(os.path.lexists(link))
+        self.assertTrue(os.path.exists(target))
+
+    def test_name_pattern(self):
+        match = self.h.SNAPSHOT_NAME.match
+        self.assertTrue(match("session-%s-123.json" % self.BOOT))
+        self.assertTrue(match("session-unknown-0.json"))
+        self.assertFalse(match("session-%s-123.json.tmp" % self.BOOT))
+        self.assertFalse(match("session-evil-1.json"))
+        self.assertFalse(match("other.json"))
+
+
+class DeadlineTests(Base):
+    def test_slow_command_reports_an_error_instead_of_hanging(self):
+        self.h.DEADLINE_S = 1
+        self.h.cmd_list = lambda: time.sleep(5)
+        out = io.StringIO()
+        started = time.monotonic()
+        with contextlib.redirect_stdout(out):
+            code = self.h.main(["list"])
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(code, 1)
+        result = json.loads(out.getvalue())
+        self.assertFalse(result["ok"])
+        self.assertIn("longer than", result["error"])
 
 
 if __name__ == "__main__":
