@@ -1,0 +1,644 @@
+#!/usr/bin/python3 -I
+"""omastart-helper: list, toggle and measure startup items for the Omarchy shell.
+
+Commands (all print JSON to stdout):
+  list                      every startup item with its state and impact
+  set <id> on|off           enable or disable an item for the next login
+  run <id> start|stop       start or stop an item right now
+  snapshot [--force]        record startup cost of this session (25-120s after login)
+
+Sources: XDG autostart (.desktop), ~/.config/hypr/autostart.lua
+(o.launch_on_start / o.exec_on_start), Omarchy's default autostart (read-only),
+and enabled systemd user services.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+CACHE = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+OMARCHY_PATH = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
+SYSTEM_XDG_DIRS = [
+    os.path.join(d, "autostart")
+    for d in (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":")
+    if d
+]
+
+USER_AUTOSTART = os.path.join(CONFIG, "autostart")
+HYPR_AUTOSTART = os.path.join(CONFIG, "hypr", "autostart.lua")
+OMARCHY_AUTOSTART = os.path.join(OMARCHY_PATH, "default", "hypr", "autostart.lua")
+STATE_DIR = os.path.join(STATE, "omastart")
+BACKUP_DIR = os.path.join(STATE_DIR, "backups")
+DISABLED_UNITS = os.path.join(STATE_DIR, "disabled-units.json")
+SNAPSHOT_DIR = os.path.join(CACHE, "omastart")
+
+OFF_MARK = "-- [omastart-off] "
+OVERRIDE_KEY = "X-Omastart-Override"
+DESKTOP = os.environ.get("XDG_CURRENT_DESKTOP") or "Hyprland"
+
+# Things the session needs: audio, keyring, portals, Omarchy's own services.
+LOCKED_PREFIXES = (
+    "pipewire", "wireplumber", "omarchy-", "gnome-keyring", "xdg-", "dbus",
+    "at-spi", "p11-kit", "wayland-", "uwsm", "graphical-session",
+)
+
+HIGH_CPU_MS = 1000
+MEDIUM_CPU_MS = 200
+SNAPSHOT_MIN_S = 25
+SNAPSHOT_MAX_S = 120
+
+LUA_LINE = re.compile(
+    r"^(?P<indent>\s*)(?P<off>" + re.escape(OFF_MARK) + r")?"
+    r"(?P<call>o\.(?P<kind>launch|exec)_on_start\(\s*(?P<q>[\"'])(?P<cmd>.*?)(?P=q)\s*\).*)$"
+)
+
+MAX_ITEMS = 300
+MAX_TEXT = 300
+
+
+# ---------------------------------------------------------------- utilities
+
+def clip(text):
+    text = "".join(ch for ch in str(text) if ch.isprintable())
+    return text[:MAX_TEXT]
+
+
+def systemd_escape(name):
+    """Escape like `systemd-escape` does for unit name components."""
+    out = []
+    for i, ch in enumerate(name):
+        if ch == "/":
+            out.append("-")
+        elif ch.isascii() and (ch.isalnum() or ch in ":_") or (ch == "." and i > 0):
+            out.append(ch)
+        else:
+            out.extend("\\x%02x" % b for b in ch.encode())
+    return "".join(out)
+
+
+def is_locked(name):
+    return name.startswith(LOCKED_PREFIXES)
+
+
+def atomic_write(path, data):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".omastart-")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(data)
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def backup_once(path):
+    """Keep the first version of a file we ever touch."""
+    if not os.path.exists(path):
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    flat = path.replace(os.sep, "%")
+    dest = os.path.join(BACKUP_DIR, flat + ".bak")
+    if not os.path.exists(dest):
+        shutil.copy2(path, dest)
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def load_json(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def systemctl(*args):
+    return subprocess.run(
+        ["systemctl", "--user", *args],
+        capture_output=True, text=True, timeout=15,
+    )
+
+
+def show_units(units, props):
+    """`systemctl --user show` for many units at once -> {Id: {prop: value}}."""
+    units = [u for u in units if u]
+    if not units:
+        return {}
+    try:
+        res = systemctl("show", *["-p" + p for p in ("Id", *props)], "--", *units)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out, cur = {}, {}
+    for line in res.stdout.splitlines() + [""]:
+        if not line.strip():
+            if "Id" in cur:
+                out[cur["Id"]] = cur
+            cur = {}
+            continue
+        key, _, value = line.partition("=")
+        cur[key] = value
+    return out
+
+
+def int_or_none(value):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    # systemd reports "unset" as UINT64_MAX
+    return None if n >= 2**63 else n
+
+
+def running_units():
+    try:
+        res = systemctl("list-units", "--all", "--plain", "--no-legend", "--type=service,scope")
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.split()[0] for line in res.stdout.splitlines() if line.split()]
+
+
+# ---------------------------------------------------------------- XDG autostart
+
+def parse_desktop(text):
+    """Keys of the [Desktop Entry] group."""
+    keys, in_entry = {}, False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            in_entry = s == "[Desktop Entry]"
+            continue
+        if in_entry and "=" in s and not s.startswith("#"):
+            k, _, v = s.partition("=")
+            keys[k.strip()] = v.strip()
+    return keys
+
+
+def desktop_enabled(keys):
+    if keys.get("Hidden", "").lower() == "true":
+        return False
+    if keys.get("X-GNOME-Autostart-enabled", "").lower() == "false":
+        return False
+    return True
+
+
+def desktop_applies(keys):
+    desktops = set(DESKTOP.split(":"))
+    only = [d for d in keys.get("OnlyShowIn", "").split(";") if d]
+    nots = [d for d in keys.get("NotShowIn", "").split(";") if d]
+    if only and not desktops.intersection(only):
+        return False
+    if desktops.intersection(nots):
+        return False
+    return True
+
+
+def xdg_items():
+    files = {}  # desktop id -> {"system": path, "user": path}
+    for directory in reversed(SYSTEM_XDG_DIRS):
+        for name in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
+            if name.endswith(".desktop"):
+                files.setdefault(name[:-8], {})["system"] = os.path.join(directory, name)
+    if os.path.isdir(USER_AUTOSTART):
+        for name in sorted(os.listdir(USER_AUTOSTART)):
+            if name.endswith(".desktop"):
+                files.setdefault(name[:-8], {})["user"] = os.path.join(USER_AUTOSTART, name)
+
+    items = []
+    for did, paths in sorted(files.items()):
+        system = parse_desktop(read_text(paths["system"]) or "") if "system" in paths else {}
+        user = parse_desktop(read_text(paths["user"]) or "") if "user" in paths else {}
+        keys = dict(system)
+        keys.update(user)
+        if not keys.get("Exec") and not system:
+            # user stub hiding something that no longer exists
+            continue
+        if not desktop_applies(keys):
+            continue
+        items.append({
+            "id": "xdg:" + did,
+            "source": "xdg",
+            "name": clip(keys.get("Name") or did),
+            "command": clip(keys.get("Exec", "")),
+            "enabled": desktop_enabled(keys),
+            "locked": is_locked(did),
+            "unit": "app-%s@autostart.service" % systemd_escape(did),
+            "path": paths.get("user") or paths.get("system"),
+        })
+    return items
+
+
+def set_desktop_key(text, key, value):
+    """Set key=value inside [Desktop Entry]; value None removes it."""
+    lines = text.split("\n")
+    entry_start, entry_end, found = None, len(lines), None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("["):
+            if entry_start is not None and i > entry_start:
+                entry_end = i
+                break
+            if s == "[Desktop Entry]":
+                entry_start = i
+        elif entry_start is not None and s.split("=", 1)[0].strip() == key:
+            found = i
+    if found is not None:
+        if value is None:
+            del lines[found]
+        else:
+            lines[found] = "%s=%s" % (key, value)
+    elif value is not None:
+        if entry_start is None:
+            lines[0:0] = ["[Desktop Entry]", "%s=%s" % (key, value)]
+        else:
+            lines.insert(entry_start + 1, "%s=%s" % (key, value))
+    return "\n".join(lines)
+
+
+def set_xdg(did, on):
+    user_path = os.path.join(USER_AUTOSTART, did + ".desktop")
+    system_path = next(
+        (os.path.join(d, did + ".desktop") for d in SYSTEM_XDG_DIRS
+         if os.path.isfile(os.path.join(d, did + ".desktop"))),
+        None,
+    )
+    user_text = read_text(user_path)
+
+    if not on:
+        if user_text is None:
+            atomic_write(user_path, "[Desktop Entry]\nHidden=true\n%s=true\n" % OVERRIDE_KEY)
+            return
+        backup_once(user_path)
+        keys = parse_desktop(user_text)
+        text = user_text
+        if keys.get("X-GNOME-Autostart-enabled", "").lower() == "true":
+            text = set_desktop_key(text, "X-GNOME-Autostart-enabled", "false")
+        text = set_desktop_key(text, "Hidden", "true")
+        atomic_write(user_path, text)
+        return
+
+    if user_text is None:
+        return  # only the system file exists and it is enabled already
+    keys = parse_desktop(user_text)
+    stub = set(keys) <= {"Hidden", OVERRIDE_KEY, "X-GNOME-Autostart-enabled"}
+    if stub and system_path:
+        # The user file only existed to hide the system one: remove it.
+        backup_once(user_path)
+        os.unlink(user_path)
+        return
+    backup_once(user_path)
+    text = user_text
+    if "Hidden" in keys:
+        text = set_desktop_key(text, "Hidden", None)
+    if keys.get("X-GNOME-Autostart-enabled", "").lower() == "false":
+        text = set_desktop_key(text, "X-GNOME-Autostart-enabled", "true")
+    atomic_write(user_path, text)
+
+
+# ---------------------------------------------------------------- Hyprland Lua
+
+def lua_entries(text):
+    """Yield (line_index, enabled, kind, command, item_id) for autostart lines."""
+    seen = {}
+    for i, line in enumerate(text.split("\n")):
+        m = LUA_LINE.match(line)
+        if not m:
+            continue
+        cmd = m.group("cmd")
+        digest = hashlib.sha1(cmd.encode()).hexdigest()[:10]
+        n = seen.get(digest, 0)
+        seen[digest] = n + 1
+        yield i, m.group("off") is None, m.group("kind"), cmd, "hypr:%s:%d" % (digest, n)
+
+
+def command_program(cmd):
+    """The executable a command line runs, skipping `uwsm-app --` and `sleep N &&`."""
+    tokens = cmd.replace("&&", " && ").replace(";", " ; ").split()
+    while tokens:
+        t = tokens[0]
+        if t in ("&&", ";", "--", "uwsm-app", "uwsm", "app", "exec", "setsid", "env") or t.startswith("-"):
+            tokens.pop(0)
+        elif t == "sleep" and len(tokens) > 1:
+            tokens = tokens[2:]
+        elif "=" in t and not t.startswith("/"):
+            tokens.pop(0)  # VAR=value
+        else:
+            return os.path.basename(t)
+    return ""
+
+
+def hypr_items():
+    text = read_text(HYPR_AUTOSTART)
+    if text is None:
+        return []
+    items = []
+    for _, enabled, kind, cmd, iid in lua_entries(text):
+        prog = command_program(cmd)
+        items.append({
+            "id": iid,
+            "source": "hypr",
+            "name": clip(prog or cmd),
+            "command": clip(cmd),
+            "enabled": enabled,
+            "locked": False,
+            # launch_on_start runs through uwsm-app, which gives it a scope
+            "unitPrefix": "app-Hyprland-%s-" % systemd_escape(prog) if kind == "launch" and prog else None,
+            "path": HYPR_AUTOSTART,
+        })
+    return items
+
+
+def set_hypr(iid, on):
+    text = read_text(HYPR_AUTOSTART)
+    if text is None:
+        raise LookupError("no %s" % HYPR_AUTOSTART)
+    lines = text.split("\n")
+    for i, enabled, _, _, eid in lua_entries(text):
+        if eid != iid:
+            continue
+        if enabled == on:
+            return
+        backup_once(HYPR_AUTOSTART)
+        m = LUA_LINE.match(lines[i])
+        lines[i] = m.group("indent") + ("" if on else OFF_MARK) + m.group("call")
+        atomic_write(HYPR_AUTOSTART, "\n".join(lines))
+        return
+    raise LookupError(iid)
+
+
+OMARCHY_EXEC = re.compile(r"hl\.exec_cmd\((.*)\)\s*$")
+LUA_STRING = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'")
+
+
+def omarchy_items():
+    text = read_text(OMARCHY_AUTOSTART)
+    if text is None:
+        return []
+    items = []
+    for i, line in enumerate(text.split("\n")):
+        s = line.strip()
+        if s.startswith("--"):
+            continue
+        m = OMARCHY_EXEC.search(s)
+        if not m:
+            continue
+        expr = m.group(1)
+        launched = "o.launch(" in expr
+        cmd = " ".join(a or b for a, b in LUA_STRING.findall(expr)).strip()
+        if launched:
+            cmd = "uwsm-app -- " + cmd if not cmd.startswith("sleep") else cmd
+        # last program in a `a; b; c` chain is the one that matters
+        prog = command_program(re.split(r"&&|;", cmd)[-1]) or command_program(cmd)
+        items.append({
+            "id": "omarchy:%d" % i,
+            "source": "omarchy",
+            "name": clip(prog or cmd),
+            "command": clip(cmd),
+            "enabled": True,
+            "locked": True,
+            "unitPrefix": "app-Hyprland-%s-" % systemd_escape(prog) if launched and prog else None,
+            "path": OMARCHY_AUTOSTART,
+        })
+    return items
+
+
+# ---------------------------------------------------------------- systemd user services
+
+def systemd_items():
+    try:
+        res = systemctl("list-unit-files", "--type=service", "--state=enabled", "--no-legend", "--plain")
+        enabled = {line.split()[0] for line in res.stdout.splitlines() if line.split()}
+    except (OSError, subprocess.SubprocessError):
+        enabled = set()
+    disabled = set(load_json(DISABLED_UNITS, [])) - enabled
+    units = sorted(u for u in enabled | disabled if "@" not in u)
+    info = show_units(units, ["Description"])
+    return [{
+        "id": "systemd:" + u,
+        "source": "systemd",
+        "name": clip(u[:-8] if u.endswith(".service") else u),
+        "command": clip(info.get(u, {}).get("Description", "")),
+        "enabled": u in enabled,
+        "locked": is_locked(u),
+        "unit": u,
+    } for u in units]
+
+
+def set_systemd(unit, on):
+    if not re.fullmatch(r"[A-Za-z0-9:_.\\@-]+\.service", unit):
+        raise LookupError(unit)
+    res = systemctl("enable" if on else "disable", "--", unit)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or "systemctl failed")
+    disabled = set(load_json(DISABLED_UNITS, []))
+    (disabled.discard if on else disabled.add)(unit)
+    atomic_write(DISABLED_UNITS, json.dumps(sorted(disabled)))
+
+
+# ---------------------------------------------------------------- impact
+
+def session_key():
+    boot = (read_text("/proc/sys/kernel/random/boot_id") or "unknown").strip()
+    info = show_units(["graphical-session.target"], ["ActiveEnterTimestampMonotonic"])
+    start = int_or_none(info.get("graphical-session.target", {}).get("ActiveEnterTimestampMonotonic"))
+    return boot, start
+
+
+def snapshot_path(boot, start):
+    return os.path.join(SNAPSHOT_DIR, "session-%s-%s.json" % (boot, start or 0))
+
+
+def measure(units, session_start):
+    props = ["CPUUsageNSec", "MemoryCurrent", "ActiveState",
+             "InactiveExitTimestampMonotonic", "ActiveEnterTimestampMonotonic"]
+    out = {}
+    for uid, p in show_units(units, props).items():
+        began = int_or_none(p.get("InactiveExitTimestampMonotonic"))
+        ready = int_or_none(p.get("ActiveEnterTimestampMonotonic"))
+        cpu = int_or_none(p.get("CPUUsageNSec"))
+        out[uid] = {
+            "active": p.get("ActiveState") == "active",
+            "cpuMs": cpu // 1_000_000 if cpu is not None else None,
+            "memBytes": int_or_none(p.get("MemoryCurrent")),
+            "startOffsetMs": (began - session_start) // 1000
+                if began and session_start and began >= session_start else None,
+            "activationMs": (ready - began) // 1000 if began and ready and ready >= began else None,
+        }
+    return out
+
+
+def cmd_snapshot(force=False):
+    boot, start = session_key()
+    path = snapshot_path(boot, start)
+    if os.path.exists(path) and not force:
+        return {"ok": True, "skipped": "exists", "path": path}
+    now_us = time.clock_gettime(time.CLOCK_MONOTONIC) * 1e6
+    age = (now_us - start) / 1e6 if start else None
+    if not force and (age is None or not SNAPSHOT_MIN_S <= age <= SNAPSHOT_MAX_S):
+        return {"ok": True, "skipped": "outside window", "sessionAgeS": age}
+    units = [u for u in running_units()
+             if u.endswith("@autostart.service") or u.startswith("app-Hyprland-")]
+    units += [i["unit"] for i in systemd_items()]
+    data = {"boot": boot, "sessionStart": start, "takenAtS": age, "units": measure(units, start)}
+    os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+    atomic_write(path, json.dumps(data))
+    # keep the last few sessions only
+    old = sorted((os.path.join(SNAPSHOT_DIR, f) for f in os.listdir(SNAPSHOT_DIR)), key=os.path.getmtime)
+    for f in old[:-5]:
+        os.unlink(f)
+    return {"ok": True, "path": path, "units": len(data["units"])}
+
+
+def level(cpu_ms):
+    if cpu_ms is None:
+        return "unknown"
+    if cpu_ms >= HIGH_CPU_MS:
+        return "high"
+    if cpu_ms >= MEDIUM_CPU_MS:
+        return "medium"
+    return "low"
+
+
+def attach_impact(items):
+    boot, start = session_key()
+    snap = load_json(snapshot_path(boot, start), None)
+    snap_units = snap.get("units", {}) if isinstance(snap, dict) else {}
+    present = running_units()
+
+    def resolve(item):
+        if item.get("unit"):
+            return item["unit"]
+        prefix = item.get("unitPrefix")
+        if prefix:
+            matches = [u for u in present if u.startswith(prefix) and u.endswith(".scope")]
+            return matches[0] if matches else None
+        return None
+
+    for item in items:
+        item["unit"] = resolve(item)
+    live = measure([i["unit"] for i in items if i["unit"]], start)
+
+    for item in items:
+        unit = item["unit"]
+        now = live.get(unit, {}) if unit else {}
+        then = snap_units.get(unit) if unit else None
+        item["running"] = bool(now.get("active"))
+        measurable = unit is not None or item.get("unitPrefix") is not None
+        if then:
+            impact = dict(then, level=level(then.get("cpuMs")), measured=True)
+        else:
+            impact = {
+                "cpuMs": None,
+                "startOffsetMs": now.get("startOffsetMs"),
+                "activationMs": now.get("activationMs"),
+                "level": "pending" if measurable and item["enabled"] else "unmeasurable",
+                "measured": False,
+            }
+        # memory is meaningful right now, not at startup
+        impact["memBytes"] = now.get("memBytes") if item["running"] else None
+        item["impact"] = impact
+        item.pop("unitPrefix", None)
+        item.pop("path", None)
+    return {"snapshot": bool(snap_units), "takenAtS": snap.get("takenAtS") if snap else None}
+
+
+# ---------------------------------------------------------------- commands
+
+def all_items():
+    items = []
+    for source in (xdg_items, hypr_items, omarchy_items, systemd_items):
+        try:
+            items.extend(source())
+        except OSError:
+            pass
+    return items[:MAX_ITEMS]
+
+
+def cmd_list():
+    items = all_items()
+    session = attach_impact(items)
+    order = {"high": 0, "medium": 1, "low": 2, "pending": 3, "unknown": 4, "unmeasurable": 5}
+    items.sort(key=lambda i: (order.get(i["impact"]["level"], 9), -(i["impact"].get("cpuMs") or 0), i["name"].lower()))
+    return {"ok": True, "session": session, "items": items}
+
+
+def find(iid):
+    for item in all_items():
+        if item["id"] == iid:
+            return item
+    raise LookupError(iid)
+
+
+def cmd_set(iid, state):
+    if state not in ("on", "off"):
+        raise ValueError("state must be on or off")
+    on = state == "on"
+    item = find(iid)
+    if item["locked"]:
+        raise PermissionError("%s is locked" % item["name"])
+    if item["source"] == "xdg":
+        set_xdg(iid[4:], on)
+    elif item["source"] == "hypr":
+        set_hypr(iid, on)
+    elif item["source"] == "systemd":
+        set_systemd(item["unit"], on)
+    return {"ok": True, "id": iid, "enabled": on}
+
+
+def cmd_run(iid, action):
+    if action not in ("start", "stop"):
+        raise ValueError("action must be start or stop")
+    item = find(iid)
+    if item["locked"]:
+        raise PermissionError("%s is locked" % item["name"])
+    attach_impact([item])
+    unit = item["unit"]
+    if not unit or (action == "start" and unit.endswith(".scope")):
+        raise RuntimeError("cannot %s this item from here" % action)
+    res = systemctl(action, "--", unit)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or "systemctl failed")
+    return {"ok": True, "id": iid, "action": action}
+
+
+def main(argv):
+    try:
+        if argv[:1] == ["list"]:
+            result = cmd_list()
+        elif argv[:1] == ["set"] and len(argv) == 3:
+            result = cmd_set(argv[1], argv[2])
+        elif argv[:1] == ["run"] and len(argv) == 3:
+            result = cmd_run(argv[1], argv[2])
+        elif argv[:1] == ["snapshot"]:
+            result = cmd_snapshot(force="--force" in argv)
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except (LookupError, ValueError, PermissionError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+        print(json.dumps({"ok": False, "error": clip(e)}))
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -3,7 +3,8 @@ name: CI
 
 on:
   push:
-    branches: [1.x]
+    branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -17,20 +18,22 @@ jobs:
   test:
     runs-on: ubuntu-latest
     container: archlinux:latest
+    env:
+      OMARCHY_PATH: /opt/omarchy
     steps:
       - name: Install the dependencies
         run: >
           pacman -Syu --noconfirm
-          actionlint editorconfig-checker git gitleaks jq markdownlint-cli2
-          qt6-declarative shellcheck shfmt typos yamllint
+          actionlint diffutils editorconfig-checker git gitleaks jq markdownlint-cli2
+          python qt6-declarative quickshell shellcheck shfmt typos yamllint
 
       - name: Check out the plugin
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Check out Omarchy for its plugin validator
-        run: git clone --depth 1 https://github.com/basecamp/omarchy.git /opt/omarchy
+      - name: Check out Omarchy for its plugin validator and shell modules
+        run: git clone --depth 1 https://github.com/omacom/omarchy.git /opt/omarchy
 
       - name: Put the Omarchy commands on PATH
         run: echo /opt/omarchy/bin >>"$GITHUB_PATH"
@@ -40,3 +43,19 @@ jobs:
 
       - name: Run the checks
         run: bin/test
+
+      - name: Check that the tag matches the manifest version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "v$(jq -r .version manifest.json)" = "$GITHUB_REF_NAME"
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

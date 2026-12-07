@@ -10,10 +10,11 @@ cd "$ROOT"
 require() {
   local name="$1"
   local hint="$2"
-  local path
-  path=$(command -v "$name" 2>/dev/null || true)
-  if [[ -z $path && -x "$QT_BIN/$name" ]]; then
+  local path=""
+  if [[ -x "$QT_BIN/$name" ]]; then
     path="$QT_BIN/$name"
+  else
+    path=$(command -v "$name" 2> /dev/null || true)
   fi
   if [[ -z $path ]]; then
     echo "bin/format: $name is absent. $hint" >&2
@@ -32,7 +33,7 @@ mapfile -t SH_FILES < <(find bin -type f -print | sort)
 
 "$QMLFORMAT" --inplace "${QML_FILES[@]}"
 "$SHFMT" --write --language-dialect bash --indent 2 --case-indent --space-redirects "${SH_FILES[@]}"
-"$JQ" --indent 2 . manifest.json >manifest.json.formatted
+"$JQ" --indent 2 . manifest.json > manifest.json.formatted
 mv manifest.json.formatted manifest.json
 MARKDOWNLINT_FIX=1 "$MARKDOWNLINT" --fix || true
 
