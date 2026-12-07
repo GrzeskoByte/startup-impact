@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "io.github.grzeskobyte.omastart",
-  "name": "Omastart",
-  "version": "0.1.0",
+  "name": "Startup Impact",
+  "version": "0.2.0",
   "author": "GrzeskoByte",
   "license": "MIT",
-  "description": "See what starts at login, turn startup apps on or off, and see how much each one costs at startup",
+  "description": "See what each startup app costs at login in CPU time and memory, and turn startup apps on or off",
   "kinds": [
     "bar-widget"
   ],
@@ -13,8 +13,8 @@
     "barWidget": "OmastartWidget.qml"
   },
   "barWidget": {
-    "displayName": "Startup apps",
-    "description": "Startup apps with on/off switches and startup impact",
+    "displayName": "Startup Impact",
+    "description": "Startup apps with their measured login cost and on/off switches",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right"

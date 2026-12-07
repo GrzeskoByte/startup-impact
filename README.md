@@ -1,8 +1,14 @@
-# Omastart
+# Startup Impact
 
-See what starts when you log in to [Omarchy](https://omarchy.org), switch each startup app on or off, and see what each one costs at login.
+See what each app that starts when you log in to [Omarchy](https://omarchy.org) costs, in CPU time and memory, and turn off the ones that are not worth it.
 
-Omastart is a bar widget. Click it to open a card that lists every startup item in four groups:
+## How it measures
+
+About 40 seconds after you log in, Startup Impact reads the CPU time and memory of each startup item from systemd, once per session. It marks each item **High** (1 s of CPU or more), **Medium** (200 ms or more) or **Low**. The bar tooltip counts the high-impact items that are on, so a slow login has a name.
+
+## What it lists
+
+Startup Impact is a bar widget. Click it to open a card that lists every startup item in four groups:
 
 | Group | Source | What the switch changes |
 | --- | --- | --- |
@@ -13,10 +19,6 @@ Omastart is a bar widget. Click it to open a card that lists every startup item 
 
 Items the session needs (PipeWire, WirePlumber, the keyring, the portals and Omarchy's own services) show a lock and have no switch. Changes apply at your next login. A disabled service that is still running offers **Stop now**.
 
-## Startup impact
-
-About 40 seconds after you log in, Omastart records the CPU time and memory of each startup item from systemd, once per session. Each item is then marked **High** (1 s of CPU or more), **Medium** (200 ms or more) or **Low**. The bar tooltip counts the high-impact items that are on.
-
 ## Install
 
 ```bash
@@ -25,11 +27,11 @@ omarchy plugin add https://github.com/GrzeskoByte/omastart.git --enable
 
 Update it with `omarchy plugin update io.github.grzeskobyte.omastart`, and remove it with `omarchy plugin remove io.github.grzeskobyte.omastart`.
 
-Omastart needs `python3` and a systemd user session, which Omarchy ships.
+Startup Impact needs `python3` and a systemd user session, which Omarchy ships.
 
 ## Files it writes
 
-Before Omastart first changes a file, it saves a copy in `~/.local/state/omastart/backups/`. It keeps the list of services it disabled in `~/.local/state/omastart/disabled-units.json`, and the measurements of the last five sessions in `~/.cache/omastart/`. It makes no network requests.
+Before Startup Impact first changes a file, it saves a copy in `~/.local/state/omastart/backups/`. It keeps the list of services it disabled in `~/.local/state/omastart/disabled-units.json`, and the measurements of the last five sessions in `~/.cache/omastart/`. It makes no network requests.
 
 ## Develop
 

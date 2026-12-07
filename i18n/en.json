@@ -1,5 +1,5 @@
 {
-  "title": "Startup apps",
+  "title": "Startup Impact",
   "tooltip": { "one": "%1 startup item", "other": "%1 startup items" },
   "tooltip.high": { "one": "%1 startup item · %2 high impact", "other": "%1 startup items · %2 high impact" },
   "summary.on": { "one": "%1 on", "other": "%1 on" },
